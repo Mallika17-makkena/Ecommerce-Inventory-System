@@ -14,6 +14,8 @@ public class DashboardPanel extends JPanel {
     private final JButton manageProducts = new JButton("Manage Products");
     private final JButton manageCategories = new JButton("Manage Categories");
     private final JButton browseCatalogue = new JButton("Browse Product Catalogue");
+    private final JButton checkoutButton = new JButton("Checkout");
+    private final JButton orderHistoryButton = new JButton("My Order History");
 
     private User user;
 
@@ -43,9 +45,15 @@ public class DashboardPanel extends JPanel {
         g.gridy = 4;
         add(browseCatalogue, g);
 
+        g.gridy = 5;
+        add(checkoutButton, g);
+
+        g.gridy = 6;
+        add(orderHistoryButton, g);
+
         JButton logout = new JButton("Logout");
 
-        g.gridy = 5;
+        g.gridy = 7;
         add(logout, g);
 
         manageProducts.addActionListener(e -> frame.showProducts(user));
@@ -53,6 +61,10 @@ public class DashboardPanel extends JPanel {
         manageCategories.addActionListener(e -> frame.showCategories(user));
 
         browseCatalogue.addActionListener(e -> frame.showCatalogue(user));
+
+        checkoutButton.addActionListener(e -> frame.showCheckout(user));
+
+        orderHistoryButton.addActionListener(e -> frame.showOrderHistory(user));
 
         logout.addActionListener(e -> {
             user = null;
@@ -71,6 +83,8 @@ public class DashboardPanel extends JPanel {
         manageCategories.setVisible(user.isAdmin());
 
         browseCatalogue.setVisible(!user.isAdmin());
+        checkoutButton.setVisible(!user.isAdmin());
+        orderHistoryButton.setVisible(!user.isAdmin());
 
         revalidate();
         repaint();

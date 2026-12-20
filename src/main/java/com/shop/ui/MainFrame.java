@@ -15,12 +15,16 @@ public class MainFrame extends JFrame {
     private final ProductPanel productPanel = new ProductPanel(this);
     private final CategoryPanel categoryPanel = new CategoryPanel(this);
     private final CataloguePanel cataloguePanel = new CataloguePanel(this);
+    private final CheckoutPanel checkoutPanel = new CheckoutPanel(this);
+    private final OrderHistoryPanel orderHistoryPanel = new OrderHistoryPanel(this);
+    private final OrderDetailsPanel orderDetailsPanel = new OrderDetailsPanel(this);
 
     public MainFrame() {
 
         setTitle("E-Commerce & Inventory Management");
         setDefaultCloseOperation(EXIT_ON_CLOSE);
-        setSize(900, 550);
+        setSize(1040, 680);
+        setMinimumSize(new Dimension(900, 580));
         setLocationRelativeTo(null);
 
         root.add(new LoginPanel(this), "login");
@@ -29,6 +33,9 @@ public class MainFrame extends JFrame {
         root.add(productPanel, "products");
         root.add(categoryPanel, "categories");
         root.add(cataloguePanel, "catalogue");
+        root.add(checkoutPanel, "checkout");
+        root.add(orderHistoryPanel, "orderHistory");
+        root.add(orderDetailsPanel, "orderDetails");
 
         add(root);
         show("login");
@@ -56,5 +63,20 @@ public class MainFrame extends JFrame {
     public void showCatalogue(User user) {
         cataloguePanel.setUser(user);
         show("catalogue");
+    }
+
+    public void showCheckout(User user) {
+        checkoutPanel.setUser(user);
+        show("checkout");
+    }
+
+    public void showOrderHistory(User user) {
+        orderHistoryPanel.setUser(user);
+        show("orderHistory");
+    }
+
+    public void showOrderDetails(User user, int orderId) {
+        orderDetailsPanel.loadOrder(user, orderId);
+        show("orderDetails");
     }
 }
