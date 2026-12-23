@@ -9,6 +9,7 @@ import com.shop.dao.PaymentDAO;
 import com.shop.dao.PaymentRecordWriter;
 import com.shop.model.CartItemView;
 import com.shop.model.Order;
+import com.shop.model.OrderItem;
 import com.shop.model.OrderRequest;
 import com.shop.model.User;
 import com.shop.util.CurrencyUtil;
@@ -20,6 +21,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -27,24 +29,42 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Checkout & Order Management Service Layer handling:
- *  - Checkout review loading & input validation
- *  - Atomic single-transaction order placement with stock locking,
- *    conditional non-negative stock updates, COD payment record,
- *    inventory sale audit entry, idempotency protection, and rollback
- *  - Customer-scoped order history (newest first)
- *  - Customer-scoped order details retrieval
- *
- * Uses BigDecimal exclusively for monetary calculations.
+ * Checkout & Order Lifecycle Service Layer handling:
+ *  - Member 1: Checkout validation, atomic order placement, customer order history & details
+ *  - Member 2: Order cancellation with atomic stock restoration, admin sequential status workflow
+ *              (pending -> confirmed -> shipped -> delivered), and COD / Test-Mode payment states
  */
 public class OrderService {
 
     private static final Logger LOGGER = Logger.getLogger(OrderService.class.getName());
 
     public static final String PAYMENT_COD = "COD";
+    public static final String PAYMENT_ONLINE_TEST = "ONLINE";
     public static final String PAYMENT_STATUS_PENDING = "pending";
+    public static final String PAYMENT_STATUS_PAID = "paid";
+    public static final String PAYMENT_STATUS_FAILED = "failed";
+    public static final String PAYMENT_STATUS_REFUNDED = "refunded";
+
+    public static final Set<String> SUPPORTED_PAYMENT_METHODS = Set.of(PAYMENT_COD, PAYMENT_ONLINE_TEST);
+    public static final Set<String> VALID_PAYMENT_STATUSES = Set.of(
+            PAYMENT_STATUS_PENDING, PAYMENT_STATUS_PAID, PAYMENT_STATUS_FAILED, PAYMENT_STATUS_REFUNDED
+    );
+
+    public static final String ORDER_STATUS_PENDING = "pending";
     public static final String ORDER_STATUS_CONFIRMED = "confirmed";
-    public static final Set<String> SUPPORTED_PAYMENT_METHODS = Set.of(PAYMENT_COD);
+    public static final String ORDER_STATUS_SHIPPED = "shipped";
+    public static final String ORDER_STATUS_DELIVERED = "delivered";
+    public static final String ORDER_STATUS_CANCELLED = "cancelled";
+
+    private static final Map<String, String> NEXT_ADMIN_STATUS = Map.of(
+            ORDER_STATUS_PENDING, ORDER_STATUS_CONFIRMED,
+            ORDER_STATUS_CONFIRMED, ORDER_STATUS_SHIPPED,
+            ORDER_STATUS_SHIPPED, ORDER_STATUS_DELIVERED
+    );
+
+    private static final Set<String> CANCELLABLE_STATUSES = Set.of(
+            ORDER_STATUS_PENDING, ORDER_STATUS_CONFIRMED
+    );
 
     private static final int MIN_ADDRESS_LENGTH = 10;
     private static final int MAX_ADDRESS_LENGTH = 500;
@@ -119,7 +139,15 @@ public class OrderService {
     public void validateSession(User actor) throws OrderException {
         if (actor == null || actor.getId() <= 0) {
             throw new OrderException(OrderException.ErrorCode.AUTH_REQUIRED,
-                    "Please log in with a valid customer account to continue.");
+                    "Please log in with a valid account to continue.");
+        }
+    }
+
+    public void validateAdminSession(User actor) throws OrderException {
+        validateSession(actor);
+        if (actor.getRole() == null || !"admin".equalsIgnoreCase(actor.getRole().trim())) {
+            throw new OrderException(OrderException.ErrorCode.FORBIDDEN,
+                    "Administrator privileges are required to perform this action.");
         }
     }
 
@@ -154,7 +182,7 @@ public class OrderService {
         String paymentMethod = request.getPaymentMethod() == null ? "" : request.getPaymentMethod().trim().toUpperCase();
         if (!SUPPORTED_PAYMENT_METHODS.contains(paymentMethod)) {
             throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
-                    "Unsupported payment method. Only Cash on Delivery (COD) is currently supported.");
+                    "Unsupported payment method. Supported methods: COD or ONLINE (Test-Mode).");
         }
 
         String idemKey = request.getIdempotencyKey() == null ? null : request.getIdempotencyKey().trim();
@@ -194,7 +222,6 @@ public class OrderService {
             }
             conn.setAutoCommit(false);
 
-            // 1. Idempotency check (prevents duplicate orders from repeated clicks / retries)
             if (request.getIdempotencyKey() != null) {
                 Optional<OrderRepository.IdempotencyMatch> match =
                         orderRepository.findByIdempotencyKey(conn, request.getIdempotencyKey());
@@ -212,17 +239,14 @@ public class OrderService {
                 }
             }
 
-            // 2. Load customer's cart items inside the transaction
             List<CartItemView> cartItems = new ArrayList<>(
                     cartReadRepository.findCartItemsByUserId(conn, actor.getId()));
             if (cartItems.isEmpty()) {
                 throw new OrderException(OrderException.ErrorCode.EMPTY_CART,
                         "Your shopping cart is empty. Add products before placing an order.");
             }
-            // Deterministic ascending product_id order prevents row-lock deadlocks
             cartItems.sort(Comparator.comparingInt(CartItemView::getProductId));
 
-            // 3. Lock product rows & validate availability/stock; compute authoritative totals
             List<ValidatedLine> validatedLines = new ArrayList<>();
             List<String> stockErrors = new ArrayList<>();
             BigDecimal computedTotal = BigDecimal.ZERO;
@@ -269,18 +293,20 @@ public class OrderService {
 
             BigDecimal grandTotal = CurrencyUtil.scale(computedTotal);
 
-            // 4. Insert order header
+            String initialOrderStatus = PAYMENT_ONLINE_TEST.equals(request.getPaymentMethod())
+                    ? ORDER_STATUS_CONFIRMED
+                    : ORDER_STATUS_PENDING;
+
             int orderId = orderRepository.insertOrder(
                     conn,
                     actor.getId(),
                     grandTotal,
-                    ORDER_STATUS_CONFIRMED,
+                    initialOrderStatus,
                     request.getShippingAddress(),
                     request.getContactPhone(),
                     request.getIdempotencyKey()
             );
 
-            // 5. Deduct stock conditionally, insert order_items, and record inventory sale history
             for (ValidatedLine line : validatedLines) {
                 boolean deducted = orderRepository.deductProductStock(conn, line.productId(), line.quantity());
                 if (!deducted) {
@@ -305,26 +331,25 @@ public class OrderService {
                 );
             }
 
-            // 6. Save COD payment record (Payment & Order Lifecycle compatible)
-            String transactionRef = "COD-ORD-" + orderId;
+            boolean isOnlineTest = PAYMENT_ONLINE_TEST.equals(request.getPaymentMethod());
+            String initialPaymentStatus = isOnlineTest ? PAYMENT_STATUS_PAID : PAYMENT_STATUS_PENDING;
+            String transactionRef = (isOnlineTest ? "TEST-ONL-" : "COD-ORD-") + orderId;
+
             paymentWriter.recordPayment(
                     conn,
                     orderId,
                     request.getPaymentMethod(),
-                    PAYMENT_STATUS_PENDING,
+                    initialPaymentStatus,
                     grandTotal,
                     transactionRef
             );
 
-            // 7. Clear cart items ONLY after order, items, stock, audit log, and payment succeed
             cartReadRepository.clearCartByUserId(conn, actor.getId());
 
-            // 8. Load persisted order snapshot before committing
             Order persistedOrder = orderRepository
                     .findOrderDetailsByIdAndUser(conn, orderId, actor.getId())
                     .orElseThrow(() -> new SQLException("Failed to reload placed order #" + orderId));
 
-            // 9. Commit entire transaction atomically
             conn.commit();
             return new OrderPlacementResult(persistedOrder, false);
 
@@ -351,7 +376,7 @@ public class OrderService {
     }
 
     // -------------------------------------------------------------------------
-    // Task 3: Order History (Customer-only, newest first)
+    // Task 3 & 4: Order History & Order Details
     // -------------------------------------------------------------------------
 
     public List<Order> getOrderHistory(User actor) throws OrderException {
@@ -363,10 +388,6 @@ public class OrderService {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // Task 4: Order Details (Customer ownership strictly enforced)
-    // -------------------------------------------------------------------------
-
     public Order getOrderDetails(User actor, int orderId) throws OrderException {
         validateSession(actor);
         if (orderId <= 0) {
@@ -374,11 +395,280 @@ public class OrderService {
                     "Please provide a valid order ID.");
         }
         try {
-            return orderRepository.findOrderDetailsByIdAndUser(orderId, actor.getId())
-                    .orElseThrow(() -> new OrderException(OrderException.ErrorCode.NOT_FOUND,
-                            "Order #" + orderId + " was not found or you do not have permission to view it."));
+            boolean isAdmin = actor.getRole() != null && "admin".equalsIgnoreCase(actor.getRole().trim());
+            Optional<Order> orderOpt = isAdmin
+                    ? orderRepository.findOrderDetailsById(orderId)
+                    : orderRepository.findOrderDetailsByIdAndUser(orderId, actor.getId());
+
+            return orderOpt.orElseThrow(() -> new OrderException(OrderException.ErrorCode.NOT_FOUND,
+                    "Order #" + orderId + " was not found or you do not have permission to view it."));
         } catch (SQLException e) {
             throw translateDatabaseException("Unable to load details for order #" + orderId + ".", e);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Member 2 — Deliverable A: Order Cancellation with Atomic Stock Restoration
+    // -------------------------------------------------------------------------
+
+    public boolean canCancelOrder(Order order) {
+        if (order == null || order.getStatus() == null) {
+            return false;
+        }
+        return CANCELLABLE_STATUSES.contains(order.getStatus().trim().toLowerCase());
+    }
+
+    public Order cancelOrder(User actor, int orderId, String reason) throws OrderException {
+        validateSession(actor);
+        if (orderId <= 0) {
+            throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR, "Invalid order ID.");
+        }
+
+        boolean isAdmin = actor.getRole() != null && "admin".equalsIgnoreCase(actor.getRole().trim());
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        int originalIsolation = Connection.TRANSACTION_REPEATABLE_READ;
+        boolean isolationChanged = false;
+
+        try {
+            conn = connectionProvider.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            originalIsolation = conn.getTransactionIsolation();
+            if (originalIsolation != Connection.TRANSACTION_READ_COMMITTED) {
+                conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                isolationChanged = true;
+            }
+            conn.setAutoCommit(false);
+
+            Order lockedOrder = orderRepository.lockOrderForUpdate(conn, orderId)
+                    .orElseThrow(() -> new OrderException(OrderException.ErrorCode.NOT_FOUND,
+                            "Order #" + orderId + " does not exist."));
+
+            if (!isAdmin && lockedOrder.getUserId() != actor.getId()) {
+                throw new OrderException(OrderException.ErrorCode.FORBIDDEN,
+                        "You are not authorized to cancel Order #" + orderId + ".");
+            }
+
+            String currentStatus = lockedOrder.getStatus() == null ? "" : lockedOrder.getStatus().trim().toLowerCase();
+            if (ORDER_STATUS_CANCELLED.equals(currentStatus)) {
+                throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
+                        "Order #" + orderId + " is already cancelled.");
+            }
+            if (!CANCELLABLE_STATUSES.contains(currentStatus)) {
+                throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
+                        "Order #" + orderId + " cannot be cancelled because its status is '" + currentStatus + "'.");
+            }
+
+            List<OrderItem> sortedItems = new ArrayList<>(lockedOrder.getItems());
+            sortedItems.sort(Comparator.comparingInt(item -> item.getProductId() == null ? Integer.MAX_VALUE : item.getProductId()));
+
+            for (OrderItem item : sortedItems) {
+                if (item.getProductId() == null) {
+                    continue;
+                }
+                Optional<OrderRepository.LockedProduct> prodOpt =
+                        orderRepository.lockProductForOrder(conn, item.getProductId());
+                if (prodOpt.isPresent()) {
+                    boolean restored = orderRepository.restoreProductStock(conn, item.getProductId(), item.getQuantity());
+                    if (!restored) {
+                        throw new SQLException("Failed to restore stock for product ID " + item.getProductId());
+                    }
+                    orderRepository.insertInventoryReturnTransaction(
+                            conn, item.getProductId(), item.getQuantity(), orderId, reason);
+                }
+            }
+
+            if (!orderRepository.updateOrderStatus(conn, orderId, ORDER_STATUS_CANCELLED)) {
+                throw new SQLException("Failed to mark Order #" + orderId + " as cancelled.");
+            }
+
+            String currentPayStatus = lockedOrder.getPaymentStatus() == null
+                    ? PAYMENT_STATUS_PENDING
+                    : lockedOrder.getPaymentStatus().trim().toLowerCase();
+            String nextPayStatus = PAYMENT_STATUS_PAID.equals(currentPayStatus)
+                    ? PAYMENT_STATUS_REFUNDED
+                    : PAYMENT_STATUS_FAILED;
+            String updatedRef = PAYMENT_STATUS_REFUNDED.equals(nextPayStatus)
+                    ? "REFUND-ORD-" + orderId
+                    : "CANCELLED-ORD-" + orderId;
+
+            paymentWriter.updatePaymentStatus(conn, orderId, nextPayStatus, updatedRef);
+
+            Order updated = orderRepository.lockOrderForUpdate(conn, orderId)
+                    .orElseThrow(() -> new SQLException("Failed to reload cancelled order #" + orderId));
+            conn.commit();
+            return updated;
+
+        } catch (OrderException e) {
+            rollbackQuietly(conn);
+            throw e;
+        } catch (SQLException e) {
+            rollbackQuietly(conn);
+            throw translateDatabaseException("Failed to cancel Order #" + orderId + "; changes were rolled back.", e);
+        } catch (RuntimeException e) {
+            rollbackQuietly(conn);
+            throw e;
+        } finally {
+            if (conn != null) {
+                restoreAndClose(conn, originalAutoCommit, originalIsolation, isolationChanged);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Member 2 — Deliverable B: Admin Order Status Workflow
+    // (pending -> confirmed -> shipped -> delivered)
+    // -------------------------------------------------------------------------
+
+    public List<Order> getAllOrdersForAdmin(User adminActor, String statusFilter) throws OrderException {
+        validateAdminSession(adminActor);
+        try {
+            return orderRepository.findAllOrders(statusFilter);
+        } catch (SQLException e) {
+            throw translateDatabaseException("Unable to load admin orders list.", e);
+        }
+    }
+
+    public String getNextAllowedStatus(String currentStatus) {
+        if (currentStatus == null) {
+            return null;
+        }
+        return NEXT_ADMIN_STATUS.get(currentStatus.trim().toLowerCase());
+    }
+
+    public Order advanceOrderStatus(User adminActor, int orderId, String targetStatus) throws OrderException {
+        validateAdminSession(adminActor);
+        if (orderId <= 0) {
+            throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR, "Invalid order ID.");
+        }
+        if (targetStatus == null || targetStatus.isBlank()) {
+            throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR, "Target order status is required.");
+        }
+
+        String normalizedTarget = targetStatus.trim().toLowerCase();
+        if (ORDER_STATUS_CANCELLED.equals(normalizedTarget)) {
+            return cancelOrder(adminActor, orderId, "Cancelled by Admin");
+        }
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        int originalIsolation = Connection.TRANSACTION_REPEATABLE_READ;
+        boolean isolationChanged = false;
+
+        try {
+            conn = connectionProvider.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            originalIsolation = conn.getTransactionIsolation();
+            if (originalIsolation != Connection.TRANSACTION_READ_COMMITTED) {
+                conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+                isolationChanged = true;
+            }
+            conn.setAutoCommit(false);
+
+            Order lockedOrder = orderRepository.lockOrderForUpdate(conn, orderId)
+                    .orElseThrow(() -> new OrderException(OrderException.ErrorCode.NOT_FOUND,
+                            "Order #" + orderId + " does not exist."));
+
+            String currentStatus = lockedOrder.getStatus() == null ? "" : lockedOrder.getStatus().trim().toLowerCase();
+            String expectedNext = NEXT_ADMIN_STATUS.get(currentStatus);
+
+            if (expectedNext == null) {
+                throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
+                        "Order #" + orderId + " is in terminal state '" + currentStatus + "' and cannot be advanced.");
+            }
+            if (!expectedNext.equals(normalizedTarget)) {
+                throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
+                        "Invalid status transition: '" + currentStatus + "' must advance to '"
+                                + expectedNext + "' (requested '" + normalizedTarget + "').");
+            }
+
+            if (!orderRepository.updateOrderStatus(conn, orderId, normalizedTarget)) {
+                throw new SQLException("Failed to update status for Order #" + orderId);
+            }
+
+            if (ORDER_STATUS_DELIVERED.equals(normalizedTarget)
+                    && PAYMENT_COD.equalsIgnoreCase(lockedOrder.getPaymentMethod())
+                    && PAYMENT_STATUS_PENDING.equalsIgnoreCase(lockedOrder.getPaymentStatus())) {
+                paymentWriter.updatePaymentStatus(
+                        conn, orderId, PAYMENT_STATUS_PAID, "COD-SETTLED-ORD-" + orderId);
+            }
+
+            Order updated = orderRepository.lockOrderForUpdate(conn, orderId)
+                    .orElseThrow(() -> new SQLException("Failed to reload updated order #" + orderId));
+            conn.commit();
+            return updated;
+
+        } catch (OrderException e) {
+            rollbackQuietly(conn);
+            throw e;
+        } catch (SQLException e) {
+            rollbackQuietly(conn);
+            throw translateDatabaseException("Failed to update order status; changes were rolled back.", e);
+        } catch (RuntimeException e) {
+            rollbackQuietly(conn);
+            throw e;
+        } finally {
+            if (conn != null) {
+                restoreAndClose(conn, originalAutoCommit, originalIsolation, isolationChanged);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Member 2 — Deliverable C: COD / Test-Mode Payment State Updates
+    // -------------------------------------------------------------------------
+
+    public Order updatePaymentState(User adminActor, int orderId, String newPaymentStatus, String customReference) throws OrderException {
+        validateAdminSession(adminActor);
+        if (orderId <= 0) {
+            throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR, "Invalid order ID.");
+        }
+        String normalizedPayStatus = newPaymentStatus == null ? "" : newPaymentStatus.trim().toLowerCase();
+        if (!VALID_PAYMENT_STATUSES.contains(normalizedPayStatus)) {
+            throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
+                    "Invalid payment status. Allowed values: pending, paid, failed, refunded.");
+        }
+
+        Connection conn = null;
+        boolean originalAutoCommit = true;
+        try {
+            conn = connectionProvider.getConnection();
+            originalAutoCommit = conn.getAutoCommit();
+            conn.setAutoCommit(false);
+
+            Order lockedOrder = orderRepository.lockOrderForUpdate(conn, orderId)
+                    .orElseThrow(() -> new OrderException(OrderException.ErrorCode.NOT_FOUND,
+                            "Order #" + orderId + " does not exist."));
+
+            String orderStatus = lockedOrder.getStatus() == null ? "" : lockedOrder.getStatus().trim().toLowerCase();
+            if (ORDER_STATUS_CANCELLED.equals(orderStatus) && PAYMENT_STATUS_PAID.equals(normalizedPayStatus)) {
+                throw new OrderException(OrderException.ErrorCode.VALIDATION_ERROR,
+                        "Cannot mark payment as 'paid' for a cancelled order.");
+            }
+
+            String ref = (customReference != null && !customReference.isBlank())
+                    ? customReference.trim()
+                    : lockedOrder.getPaymentMethod() + "-" + normalizedPayStatus.toUpperCase() + "-ORD-" + orderId;
+
+            if (!paymentWriter.updatePaymentStatus(conn, orderId, normalizedPayStatus, ref)) {
+                throw new SQLException("No payment record found to update for Order #" + orderId);
+            }
+
+            Order updated = orderRepository.lockOrderForUpdate(conn, orderId)
+                    .orElseThrow(() -> new SQLException("Failed to reload order #" + orderId));
+            conn.commit();
+            return updated;
+
+        } catch (OrderException e) {
+            rollbackQuietly(conn);
+            throw e;
+        } catch (SQLException e) {
+            rollbackQuietly(conn);
+            throw translateDatabaseException("Failed to update payment state; changes were rolled back.", e);
+        } finally {
+            if (conn != null) {
+                restoreAndClose(conn, originalAutoCommit, Connection.TRANSACTION_REPEATABLE_READ, false);
+            }
         }
     }
 

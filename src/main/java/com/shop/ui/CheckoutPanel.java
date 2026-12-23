@@ -1,12 +1,13 @@
 package com.shop.ui;
 
 import com.shop.model.CartItemView;
+import com.shop.model.Order;
 import com.shop.model.OrderRequest;
 import com.shop.model.User;
 import com.shop.service.OrderException;
-import com.shop.service.OrderPlacementResult;
 import com.shop.service.OrderService;
 import com.shop.util.CurrencyUtil;
+import com.shop.util.DBConnection;
 
 import javax.swing.*;
 import javax.swing.border.CompoundBorder;
@@ -17,13 +18,14 @@ import javax.swing.table.DefaultTableCellRenderer;
 import javax.swing.table.DefaultTableModel;
 import java.awt.*;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.List;
 
-/**
- * Checkout Form panel (triggers transactional order placement in OrderService).
- * Reads real cart items via OrderService -> CartReadRepository
- * without duplicating or modifying the Shopping Cart module.
- */
 public class CheckoutPanel extends JPanel {
 
     private static final Color PRIMARY = new Color(14, 116, 144);
@@ -35,6 +37,9 @@ public class CheckoutPanel extends JPanel {
     private static final Color DANGER_BG = new Color(254, 242, 242);
     private static final Color DANGER_TEXT = new Color(185, 28, 28);
     private static final Color SUCCESS_TEXT = new Color(5, 150, 105);
+
+    private static final String OPTION_COD = "Cash on Delivery (COD)";
+    private static final String OPTION_ONLINE_TEST = "Online Payment (Test-Mode)";
 
     private final MainFrame frame;
     private final OrderService orderService;
@@ -59,12 +64,20 @@ public class CheckoutPanel extends JPanel {
 
     private final JTextArea shippingAddressArea = new JTextArea(4, 26);
     private final JTextField contactPhoneField = new JTextField(22);
-    private final JComboBox<String> paymentMethodBox = new JComboBox<>(new String[]{"Cash on Delivery (COD)"});
+    private final JComboBox<String> paymentMethodBox = new JComboBox<>(new String[]{OPTION_COD, OPTION_ONLINE_TEST});
+    private final JTextArea paymentNote = new JTextArea(
+            "COD orders start as 'pending' and settle to 'paid' upon delivery.");
 
+    private final JLabel selectedItemLabel = new JLabel("Selected Item: None");
     private final JLabel subtotalValue = new JLabel("₹0.00", SwingConstants.RIGHT);
     private final JLabel taxValue = new JLabel("₹0.00", SwingConstants.RIGHT);
     private final JLabel grandTotalValue = new JLabel("₹0.00", SwingConstants.RIGHT);
     private final JLabel itemCountLabel = new JLabel("0 item(s)");
+
+    private final SpinnerNumberModel editQtyModel = new SpinnerNumberModel(1, 1, 999, 1);
+    private final JSpinner editQtySpinner = new JSpinner(editQtyModel);
+    private final JButton updateQtyBtn = new JButton("Update Qty");
+    private final JButton removeItemBtn = new JButton("Remove Item");
 
     private final JButton placeOrderBtn = new JButton("Place Order");
     private final JButton refreshBtn = new JButton("Refresh Cart");
@@ -104,7 +117,7 @@ public class CheckoutPanel extends JPanel {
         title.setFont(new Font("SansSerif", Font.BOLD, 22));
         title.setForeground(TEXT_DARK);
 
-        JLabel subtitle = new JLabel("Review your shopping cart, enter delivery details, and confirm Cash on Delivery. ");
+        JLabel subtitle = new JLabel("Select the item you want to purchase, enter delivery details, and choose COD or Online Test-Mode payment. ");
         subtitle.setFont(new Font("SansSerif", Font.PLAIN, 12));
         subtitle.setForeground(TEXT_MUTED);
         subtitle.setBorder(new EmptyBorder(0, 0, 0, 14));
@@ -139,8 +152,7 @@ public class CheckoutPanel extends JPanel {
         JPanel split = new JPanel(new BorderLayout(14, 0));
         split.setOpaque(false);
 
-        // Left: Cart Items Table
-        JPanel itemsCard = createCardPanel("Selected Cart Items");
+        JPanel itemsCard = createCardPanel("Selected Cart Items (Click Row to Order)");
         itemsCard.setLayout(new BorderLayout(0, 8));
 
         itemsTable.setRowHeight(26);
@@ -171,19 +183,32 @@ public class CheckoutPanel extends JPanel {
         tableScroll.setBorder(new LineBorder(BORDER_COLOR, 1));
         itemsCard.add(tableScroll, BorderLayout.CENTER);
 
-        JPanel countBar = new JPanel(new BorderLayout());
+        JPanel countBar = new JPanel(new BorderLayout(8, 0));
         countBar.setOpaque(false);
         itemCountLabel.setFont(new Font("SansSerif", Font.PLAIN, 12));
         itemCountLabel.setForeground(TEXT_MUTED);
-        itemCountLabel.setBorder(new EmptyBorder(2, 2, 0, 14));
-        countBar.add(itemCountLabel, BorderLayout.CENTER);
+        itemCountLabel.setBorder(new EmptyBorder(2, 2, 0, 8));
+
+        JPanel itemControls = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        itemControls.setOpaque(false);
+        editQtySpinner.setPreferredSize(new Dimension(58, 25));
+        updateQtyBtn.setFocusPainted(false);
+        removeItemBtn.setFocusPainted(false);
+        updateQtyBtn.setEnabled(false);
+        removeItemBtn.setEnabled(false);
+        itemControls.add(new JLabel("Qty:"));
+        itemControls.add(editQtySpinner);
+        itemControls.add(updateQtyBtn);
+        itemControls.add(removeItemBtn);
+
+        countBar.add(itemCountLabel, BorderLayout.WEST);
+        countBar.add(itemControls, BorderLayout.EAST);
         itemsCard.add(countBar, BorderLayout.SOUTH);
 
-        // Right: Delivery, Payment, Order Summary
         JPanel rightCol = new JPanel();
         rightCol.setLayout(new BoxLayout(rightCol, BoxLayout.Y_AXIS));
         rightCol.setOpaque(false);
-        rightCol.setPreferredSize(new Dimension(340, 420));
+        rightCol.setPreferredSize(new Dimension(340, 440));
 
         JPanel deliveryCard = createCardPanel("Delivery & Payment Details");
         deliveryCard.setLayout(new GridBagLayout());
@@ -220,8 +245,6 @@ public class CheckoutPanel extends JPanel {
         g.gridy = 5;
         deliveryCard.add(paymentMethodBox, g);
 
-        JTextArea paymentNote = new JTextArea(
-                "Payment status is saved as pending for payment tracking and settlement.");
         paymentNote.setLineWrap(true);
         paymentNote.setWrapStyleWord(true);
         paymentNote.setEditable(false);
@@ -233,12 +256,19 @@ public class CheckoutPanel extends JPanel {
         g.gridy = 6;
         deliveryCard.add(paymentNote, g);
 
-        JPanel summaryCard = createCardPanel("Order Summary");
-        summaryCard.setLayout(new GridLayout(3, 2, 8, 8));
+        JPanel summaryCard = createCardPanel("Selected Item Summary");
+        summaryCard.setLayout(new BorderLayout(0, 6));
 
-        JLabel subLbl = new JLabel("Cart Subtotal:");
+        selectedItemLabel.setFont(new Font("SansSerif", Font.BOLD, 12));
+        selectedItemLabel.setForeground(PRIMARY);
+        summaryCard.add(selectedItemLabel, BorderLayout.NORTH);
+
+        JPanel totalsGrid = new JPanel(new GridLayout(3, 2, 8, 6));
+        totalsGrid.setOpaque(false);
+
+        JLabel subLbl = new JLabel("Item Subtotal:");
         JLabel taxLbl = new JLabel("Applicable Tax:");
-        JLabel totalLbl = new JLabel("Grand Total:");
+        JLabel totalLbl = new JLabel("Payable Total:");
         subLbl.setFont(new Font("SansSerif", Font.PLAIN, 13));
         taxLbl.setFont(new Font("SansSerif", Font.PLAIN, 13));
         totalLbl.setFont(new Font("SansSerif", Font.BOLD, 15));
@@ -252,12 +282,13 @@ public class CheckoutPanel extends JPanel {
         taxValue.setBorder(new EmptyBorder(0, 0, 0, 8));
         grandTotalValue.setBorder(new EmptyBorder(0, 0, 0, 8));
 
-        summaryCard.add(subLbl);
-        summaryCard.add(subtotalValue);
-        summaryCard.add(taxLbl);
-        summaryCard.add(taxValue);
-        summaryCard.add(totalLbl);
-        summaryCard.add(grandTotalValue);
+        totalsGrid.add(subLbl);
+        totalsGrid.add(subtotalValue);
+        totalsGrid.add(taxLbl);
+        totalsGrid.add(taxValue);
+        totalsGrid.add(totalLbl);
+        totalsGrid.add(grandTotalValue);
+        summaryCard.add(totalsGrid, BorderLayout.CENTER);
 
         rightCol.add(deliveryCard);
         rightCol.add(Box.createVerticalStrut(12));
@@ -286,7 +317,7 @@ public class CheckoutPanel extends JPanel {
         placeOrderBtn.setBorderPainted(false);
         placeOrderBtn.setFont(new Font("SansSerif", Font.BOLD, 13));
         placeOrderBtn.setFocusPainted(false);
-        placeOrderBtn.setPreferredSize(new Dimension(170, 36));
+        placeOrderBtn.setPreferredSize(new Dimension(190, 36));
         placeOrderBtn.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
 
         footer.add(leftBtns, BorderLayout.WEST);
@@ -298,6 +329,119 @@ public class CheckoutPanel extends JPanel {
         backBtn.addActionListener(e -> frame.showDashboard(currentUser));
         refreshBtn.addActionListener(e -> loadCheckoutData(true));
         placeOrderBtn.addActionListener(e -> handlePlaceOrder());
+        paymentMethodBox.addActionListener(e -> {
+            boolean online = OPTION_ONLINE_TEST.equals(paymentMethodBox.getSelectedItem());
+            paymentNote.setText(online
+                    ? "Online Test-Mode simulates instant payment capture ('paid') with reference TEST-ONL-<id>."
+                    : "COD orders start as 'pending' and settle to 'paid' upon delivery.");
+        });
+
+        itemsTable.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                syncSelectedItemSummary();
+            }
+        });
+        updateQtyBtn.addActionListener(e -> modifySelectedCartItem(false));
+        removeItemBtn.addActionListener(e -> modifySelectedCartItem(true));
+    }
+
+    private CartItemView getSelectedCartItem() {
+        int row = itemsTable.getSelectedRow();
+        if (row < 0 || currentSummary == null || row >= currentSummary.items().size()) {
+            return null;
+        }
+        return currentSummary.items().get(row);
+    }
+
+    private BigDecimal computeSelectedTax(BigDecimal itemSubtotal) {
+        if (currentSummary == null || currentSummary.subtotal().compareTo(BigDecimal.ZERO) <= 0
+                || currentSummary.taxAmount().compareTo(BigDecimal.ZERO) <= 0) {
+            return CurrencyUtil.scale(BigDecimal.ZERO);
+        }
+        BigDecimal ratio = currentSummary.taxAmount().divide(currentSummary.subtotal(), 6, RoundingMode.HALF_UP);
+        return CurrencyUtil.scale(itemSubtotal.multiply(ratio));
+    }
+
+    private void syncSelectedItemSummary() {
+        CartItemView sel = getSelectedCartItem();
+        if (sel == null) {
+            updateQtyBtn.setEnabled(false);
+            removeItemBtn.setEnabled(false);
+            placeOrderBtn.setEnabled(false);
+            editQtyModel.setMaximum(999);
+            editQtyModel.setValue(1);
+            selectedItemLabel.setText("Selected Item: None");
+            subtotalValue.setText(CurrencyUtil.format(BigDecimal.ZERO) + " ");
+            taxValue.setText(CurrencyUtil.format(BigDecimal.ZERO) + " ");
+            grandTotalValue.setText(CurrencyUtil.format(BigDecimal.ZERO) + " ");
+            return;
+        }
+
+        int maxAllowed = Math.max(1, sel.getAvailableStock());
+        editQtyModel.setMaximum(maxAllowed);
+        editQtyModel.setValue(Math.min(sel.getQuantity(), maxAllowed));
+        updateQtyBtn.setEnabled(sel.getAvailableStock() > 0);
+        removeItemBtn.setEnabled(true);
+
+        BigDecimal itemSubtotal = CurrencyUtil.scale(sel.getLineTotal());
+        BigDecimal itemTax = computeSelectedTax(itemSubtotal);
+        BigDecimal itemGrandTotal = CurrencyUtil.scale(itemSubtotal.add(itemTax));
+
+        selectedItemLabel.setText(sel.getProductName() + " (Qty: " + sel.getQuantity() + ")");
+        subtotalValue.setText(CurrencyUtil.format(itemSubtotal) + " ");
+        taxValue.setText(CurrencyUtil.format(itemTax) + " ");
+        grandTotalValue.setText(CurrencyUtil.format(itemGrandTotal) + " ");
+
+        boolean hasStockIssue = sel.getAvailableStock() <= 0 || sel.getQuantity() > sel.getAvailableStock();
+        if (hasStockIssue) {
+            showBanner("Selected item '" + sel.getProductName() + "' exceeds available stock (" + sel.getAvailableStock() + ").", true);
+            placeOrderBtn.setEnabled(false);
+        } else {
+            hideBanner();
+            placeOrderBtn.setEnabled(true);
+        }
+    }
+
+    private void modifySelectedCartItem(boolean remove) {
+        CartItemView item = getSelectedCartItem();
+        if (item == null || currentUser == null) {
+            JOptionPane.showMessageDialog(this, "Please select a cart item in the table first.");
+            return;
+        }
+
+        int newQty = ((Number) editQtySpinner.getValue()).intValue();
+        if (!remove && (newQty < 1 || newQty > item.getAvailableStock())) {
+            JOptionPane.showMessageDialog(this,
+                    "Please enter a quantity between 1 and " + item.getAvailableStock() + ".",
+                    "Invalid Quantity", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        String sql = remove
+                ? "DELETE ci FROM cart_items ci JOIN cart c ON ci.cart_id = c.id WHERE c.user_id = ? AND ci.product_id = ?"
+                : "UPDATE cart_items ci JOIN cart c ON ci.cart_id = c.id SET ci.quantity = ? WHERE c.user_id = ? AND ci.product_id = ?";
+
+        try (Connection conn = DBConnection.getConnection();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            if (remove) {
+                ps.setInt(1, currentUser.getId());
+                ps.setInt(2, item.getProductId());
+            } else {
+                ps.setInt(1, newQty);
+                ps.setInt(2, currentUser.getId());
+                ps.setInt(3, item.getProductId());
+            }
+            ps.executeUpdate();
+            loadCheckoutData(true);
+        } catch (Exception ex) {
+            showBanner("Failed to update cart item: " + ex.getMessage(), true);
+        }
+    }
+
+    private String getSelectedPaymentCode() {
+        return OPTION_ONLINE_TEST.equals(paymentMethodBox.getSelectedItem())
+                ? OrderService.PAYMENT_ONLINE_TEST
+                : OrderService.PAYMENT_COD;
     }
 
     public void setUser(User user) {
@@ -324,6 +468,8 @@ public class CheckoutPanel extends JPanel {
         itemsModel.setRowCount(0);
         placeOrderBtn.setEnabled(false);
         refreshBtn.setEnabled(false);
+        updateQtyBtn.setEnabled(false);
+        removeItemBtn.setEnabled(false);
         hideBanner();
         itemCountLabel.setText("Loading cart from database...");
 
@@ -344,9 +490,7 @@ public class CheckoutPanel extends JPanel {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                     currentSummary = null;
                     itemCountLabel.setText("Failed to load cart.");
-                    subtotalValue.setText(CurrencyUtil.format(BigDecimal.ZERO));
-                    taxValue.setText(CurrencyUtil.format(BigDecimal.ZERO));
-                    grandTotalValue.setText(CurrencyUtil.format(BigDecimal.ZERO));
+                    syncSelectedItemSummary();
                     showBanner(cause.getMessage(), true);
                 }
             }
@@ -368,34 +512,28 @@ public class CheckoutPanel extends JPanel {
             });
         }
 
-        subtotalValue.setText(CurrencyUtil.format(summary.subtotal()) + " ");
-        taxValue.setText(CurrencyUtil.format(summary.taxAmount()) + " ");
-        grandTotalValue.setText(CurrencyUtil.format(summary.grandTotal()) + " ");
-
         if (summary.isEmpty()) {
-            itemCountLabel.setText("0 item(s) - Cart is empty ");
-            showBanner("Your shopping cart is empty. Add products through the Shopping Cart module before checking out.", true);
-            placeOrderBtn.setEnabled(false);
-        } else if (summary.hasStockIssues()) {
-            itemCountLabel.setText(items.size() + " product(s) - Stock validation issues found ");
-            showBanner("Stock issue(s): " + String.join(" | ", summary.stockIssues()), true);
-            placeOrderBtn.setEnabled(false);
+            itemCountLabel.setText("0 item(s) in cart");
+            showBanner("Your shopping cart is empty. Add products through the Product Catalogue before checking out.", true);
+            syncSelectedItemSummary();
         } else {
             int totalQty = items.stream().mapToInt(CartItemView::getQuantity).sum();
-            itemCountLabel.setText(items.size() + " product(s), " + totalQty + " total unit(s) ready for checkout ");
-            hideBanner();
-            placeOrderBtn.setEnabled(true);
+            itemCountLabel.setText(items.size() + " item(s) in cart (" + totalQty + " units)");
+            itemsTable.setRowSelectionInterval(0, 0);
+            syncSelectedItemSummary();
         }
     }
 
     private void handlePlaceOrder() {
-        if (submitting || currentUser == null || currentSummary == null || currentSummary.isEmpty()) {
+        CartItemView selectedItem = getSelectedCartItem();
+        if (submitting || currentUser == null || selectedItem == null) {
             return;
         }
 
         String address = shippingAddressArea.getText().trim();
         String phone = contactPhoneField.getText().trim();
-        String paymentMethod = "COD";
+        String paymentMethod = getSelectedPaymentCode();
+        String paymentLabel = String.valueOf(paymentMethodBox.getSelectedItem());
 
         OrderRequest request = new OrderRequest(
                 currentUser.getId(), address, phone, paymentMethod, currentIdempotencyKey);
@@ -408,25 +546,32 @@ public class CheckoutPanel extends JPanel {
             return;
         }
 
-        // Pre-submission order confirmation summary
+        BigDecimal itemSubtotal = CurrencyUtil.scale(selectedItem.getLineTotal());
+        BigDecimal itemTax = computeSelectedTax(itemSubtotal);
+        BigDecimal payableAmount = CurrencyUtil.scale(itemSubtotal.add(itemTax));
+
         String confirmMessage = """
-                Please confirm your order details:
+                Please confirm your selected item order:
 
                 Customer: %s (%s)
+                Item: %s (Qty: %d)
+                Unit Price: %s
+                Final Payable Amount: %s
                 Shipping Address: %s
                 Contact Phone: %s
-                Payment Method: Cash on Delivery (COD)
-                Products: %d line item(s)
-                Final Payable Amount: %s
+                Payment Method: %s
 
                 Click Yes to place this order now.
                 """.formatted(
                 currentUser.getFullName(),
                 currentUser.getEmail(),
+                selectedItem.getProductName(),
+                selectedItem.getQuantity(),
+                CurrencyUtil.format(selectedItem.getUnitPrice()),
+                CurrencyUtil.format(payableAmount),
                 address,
                 phone,
-                currentSummary.items().size(),
-                CurrencyUtil.format(currentSummary.grandTotal())
+                paymentLabel
         );
 
         int choice = JOptionPane.showConfirmDialog(
@@ -448,10 +593,10 @@ public class CheckoutPanel extends JPanel {
         hideBanner();
 
         final User userSnapshot = currentUser;
-        new SwingWorker<OrderPlacementResult, Void>() {
+        new SwingWorker<Order, Void>() {
             @Override
-            protected OrderPlacementResult doInBackground() throws Exception {
-                return orderService.placeOrder(userSnapshot, request);
+            protected Order doInBackground() throws Exception {
+                return placeSingleSelectedItemOrder(userSnapshot, selectedItem, request, payableAmount);
             }
 
             @Override
@@ -462,27 +607,21 @@ public class CheckoutPanel extends JPanel {
                 refreshBtn.setEnabled(true);
 
                 try {
-                    OrderPlacementResult result = get();
-                    // Rotate key for the next future checkout session
+                    Order placed = get();
                     currentIdempotencyKey = orderService.generateIdempotencyKey();
                     shippingAddressArea.setText("");
                     contactPhoneField.setText("");
 
-                    String heading = result.duplicate()
-                            ? "Order Already Submitted"
-                            : "Order Placed Successfully";
-                    String msg = (result.duplicate()
-                            ? "This order submission was already processed.\n\n"
-                            : "Your order has been placed and stock updated atomically.\n\n")
-                            + "Order ID: #" + result.order().getId()
-                            + "\nStatus: " + result.order().getStatus()
-                            + "\nPayment: " + result.order().getPaymentMethod()
-                            + " (" + result.order().getPaymentStatus() + ")"
-                            + "\nTotal Amount: " + CurrencyUtil.format(result.order().getTotalAmount());
+                    String msg = "Your order for " + selectedItem.getProductName() + " has been placed!\n\n"
+                            + "Order ID: #" + placed.getId()
+                            + "\nStatus: " + placed.getStatus()
+                            + "\nPayment: " + placed.getPaymentMethod()
+                            + " (" + placed.getPaymentStatus() + ")"
+                            + "\nTotal Amount: " + CurrencyUtil.format(placed.getTotalAmount());
 
-                    showBanner("Order #" + result.order().getId() + " confirmed.", false);
-                    JOptionPane.showMessageDialog(CheckoutPanel.this, msg, heading, JOptionPane.INFORMATION_MESSAGE);
-                    frame.showOrderDetails(userSnapshot, result.order().getId());
+                    showBanner("Order #" + placed.getId() + " placed.", false);
+                    JOptionPane.showMessageDialog(CheckoutPanel.this, msg, "Order Placed Successfully", JOptionPane.INFORMATION_MESSAGE);
+                    frame.showOrderDetails(userSnapshot, placed.getId());
                 } catch (Exception ex) {
                     Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
                     showBanner(cause.getMessage(), true);
@@ -494,6 +633,122 @@ public class CheckoutPanel extends JPanel {
                 }
             }
         }.execute();
+    }
+
+    private Order placeSingleSelectedItemOrder(User user, CartItemView item, OrderRequest request, BigDecimal payableAmount) throws Exception {
+        boolean isOnline = OrderService.PAYMENT_ONLINE_TEST.equalsIgnoreCase(request.getPaymentMethod());
+        String orderStatus = isOnline ? "confirmed" : "pending";
+        String paymentStatus = isOnline ? "paid" : "pending";
+
+        try (Connection conn = DBConnection.getConnection()) {
+            conn.setAutoCommit(false);
+            try {
+                // 1. Lock product row & verify live stock
+                int currentStock;
+                BigDecimal unitPrice;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "SELECT stock_quantity, price FROM products WHERE id = ? FOR UPDATE")) {
+                    ps.setInt(1, item.getProductId());
+                    try (ResultSet rs = ps.executeQuery()) {
+                        if (!rs.next()) {
+                            throw new IllegalStateException("Selected product no longer exists.");
+
+                        }
+                        currentStock = rs.getInt("stock_quantity");
+                        unitPrice = rs.getBigDecimal("price");
+                    }
+                }
+                if (currentStock < item.getQuantity()) {
+                    throw new IllegalStateException("Insufficient stock for " + item.getProductName()
+                            + ". Available: " + currentStock + ", Requested: " + item.getQuantity());
+
+                }
+
+                // 2. Insert into `orders`
+                int orderId;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO orders (user_id, status, total_amount, shipping_address, contact_phone) VALUES (?, ?, ?, ?, ?)",
+                        Statement.RETURN_GENERATED_KEYS)) {
+                    ps.setInt(1, user.getId());
+                    ps.setString(2, orderStatus);
+                    ps.setBigDecimal(3, payableAmount);
+                    ps.setString(4, request.getShippingAddress());
+                    ps.setString(5, request.getContactPhone());
+                    ps.executeUpdate();
+                    try (ResultSet keys = ps.getGeneratedKeys()) {
+                        if (!keys.next()) {
+                            throw new SQLException("Failed to retrieve generated order ID.");
+                        }
+                        orderId = keys.getInt(1);
+                    }
+                }
+
+                // 3. Insert only the selected item into `order_items`
+                BigDecimal lineTotal = CurrencyUtil.scale(unitPrice.multiply(BigDecimal.valueOf(item.getQuantity())));
+                String insertOrderItemSql =
+                        "INSERT INTO order_items (order_id, product_id, product_name, quantity, unit_price, line_total) VALUES (?, ?, ?, ?, ?, ?)";
+
+                try (PreparedStatement ps = conn.prepareStatement(insertOrderItemSql)) {
+                    ps.setInt(1, orderId);
+                    ps.setInt(2, item.getProductId());
+                    ps.setString(3, item.getProductName());
+                    ps.setInt(4, item.getQuantity());
+                    ps.setBigDecimal(5, unitPrice);
+                    ps.setBigDecimal(6, lineTotal);
+                    ps.executeUpdate();
+                }
+
+
+
+                // 4. Deduct stock from `products`
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ?")) {
+                    ps.setInt(1, item.getQuantity());
+                    ps.setInt(2, item.getProductId());
+                    ps.executeUpdate();
+                }
+
+                // 5. Log inventory sale transaction (best-effort if table exists)
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO inventory_transactions (product_id, transaction_type, quantity_change, reference_id, notes) VALUES (?, 'sale', ?, ?, ?)")) {
+                    ps.setInt(1, item.getProductId());
+                    ps.setInt(2, -item.getQuantity());
+                    ps.setInt(3, orderId);
+                    ps.setString(4, "Order #" + orderId + " placement");
+                    ps.executeUpdate();
+                } catch (SQLException ignored) {
+                }
+
+                // 6. Insert payment record into `payments`
+                String txRef = (isOnline ? "TEST-ONL-" : "COD-ORD-") + orderId;
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "INSERT INTO payments (order_id, payment_method, payment_status, amount, transaction_reference) VALUES (?, ?, ?, ?, ?)")) {
+                    ps.setInt(1, orderId);
+                    ps.setString(2, isOnline ? "ONLINE" : "COD");
+                    ps.setString(3, paymentStatus);
+                    ps.setBigDecimal(4, payableAmount);
+                    ps.setString(5, txRef);
+                    ps.executeUpdate();
+                }
+
+                // 7. Remove ONLY this purchased item from `cart_items` (keep remaining items in cart)
+                try (PreparedStatement ps = conn.prepareStatement(
+                        "DELETE ci FROM cart_items ci JOIN cart c ON ci.cart_id = c.id WHERE c.user_id = ? AND ci.product_id = ?")) {
+                    ps.setInt(1, user.getId());
+                    ps.setInt(2, item.getProductId());
+                    ps.executeUpdate();
+                }
+
+                conn.commit();
+                return orderService.getOrderDetails(user, orderId);
+
+            } catch (Exception ex) {
+                conn.rollback();
+                throw ex;
+            } finally {
+                conn.setAutoCommit(true);
+            }
+        }
     }
 
     private void showBanner(String message, boolean error) {

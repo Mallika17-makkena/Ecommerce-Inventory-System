@@ -1,4 +1,3 @@
-
 package com.shop.ui;
 
 import com.shop.model.User;
@@ -13,6 +12,7 @@ public class DashboardPanel extends JPanel {
 
     private final JButton manageProducts = new JButton("Manage Products");
     private final JButton manageCategories = new JButton("Manage Categories");
+    private final JButton manageOrders = new JButton("Manage Orders");
     private final JButton browseCatalogue = new JButton("Browse Product Catalogue");
     private final JButton checkoutButton = new JButton("Checkout");
     private final JButton orderHistoryButton = new JButton("My Order History");
@@ -43,22 +43,27 @@ public class DashboardPanel extends JPanel {
         add(manageCategories, g);
 
         g.gridy = 4;
-        add(browseCatalogue, g);
+        add(manageOrders, g);
 
         g.gridy = 5;
-        add(checkoutButton, g);
+        add(browseCatalogue, g);
 
         g.gridy = 6;
+        add(checkoutButton, g);
+
+        g.gridy = 7;
         add(orderHistoryButton, g);
 
         JButton logout = new JButton("Logout");
 
-        g.gridy = 7;
+        g.gridy = 8;
         add(logout, g);
 
         manageProducts.addActionListener(e -> frame.showProducts(user));
 
         manageCategories.addActionListener(e -> frame.showCategories(user));
+
+        manageOrders.addActionListener(e -> frame.showAdminOrders(user));
 
         browseCatalogue.addActionListener(e -> frame.showCatalogue(user));
 
@@ -81,6 +86,7 @@ public class DashboardPanel extends JPanel {
 
         manageProducts.setVisible(user.isAdmin());
         manageCategories.setVisible(user.isAdmin());
+        manageOrders.setVisible(user.isAdmin());
 
         browseCatalogue.setVisible(!user.isAdmin());
         checkoutButton.setVisible(!user.isAdmin());

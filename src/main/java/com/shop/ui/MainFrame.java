@@ -1,4 +1,3 @@
-
 package com.shop.ui;
 
 import com.shop.model.User;
@@ -18,6 +17,7 @@ public class MainFrame extends JFrame {
     private final CheckoutPanel checkoutPanel = new CheckoutPanel(this);
     private final OrderHistoryPanel orderHistoryPanel = new OrderHistoryPanel(this);
     private final OrderDetailsPanel orderDetailsPanel = new OrderDetailsPanel(this);
+    private final AdminOrderManagementPanel adminOrderPanel = new AdminOrderManagementPanel(this);
 
     public MainFrame() {
 
@@ -36,6 +36,7 @@ public class MainFrame extends JFrame {
         root.add(checkoutPanel, "checkout");
         root.add(orderHistoryPanel, "orderHistory");
         root.add(orderDetailsPanel, "orderDetails");
+        root.add(adminOrderPanel, "adminOrders");
 
         add(root);
         show("login");
@@ -78,5 +79,10 @@ public class MainFrame extends JFrame {
     public void showOrderDetails(User user, int orderId) {
         orderDetailsPanel.loadOrder(user, orderId);
         show("orderDetails");
+    }
+
+    public void showAdminOrders(User user) {
+        adminOrderPanel.setUser(user);
+        show("adminOrders");
     }
 }

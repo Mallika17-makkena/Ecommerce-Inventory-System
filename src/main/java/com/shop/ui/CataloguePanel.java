@@ -4,6 +4,7 @@ import com.shop.model.Category;
 import com.shop.model.Product;
 import com.shop.model.User;
 import com.shop.service.CatalogService;
+import com.shop.util.DBConnection;
 
 import javax.swing.*;
 import javax.swing.table.DefaultTableModel;
@@ -11,6 +12,9 @@ import java.awt.*;
 import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.math.BigDecimal;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.List;
 
@@ -24,6 +28,11 @@ public class CataloguePanel extends JPanel {
     private final JTextField maxPriceField = new JTextField(7);
     private final JComboBox<Category> categoryBox = new JComboBox<>();
     private final JLabel statusLabel = new JLabel(" ");
+
+    private final SpinnerNumberModel qtyModel = new SpinnerNumberModel(1, 1, 999, 1);
+    private final JSpinner quantitySpinner = new JSpinner(qtyModel);
+    private final JButton addToCartButton = new JButton("Add to Cart");
+    private final JButton goToCheckoutButton = new JButton("Go to Checkout");
 
     private final DefaultTableModel model = new DefaultTableModel(
             new String[]{"ID", "SKU", "Product Name", "Category", "Price", "Stock", "Availability"}, 0) {
@@ -86,19 +95,45 @@ public class CataloguePanel extends JPanel {
             }
         });
 
+        table.getSelectionModel().addListSelectionListener(e -> {
+            if (!e.getValueIsAdjusting()) {
+                syncQuantitySpinnerWithSelection();
+            }
+        });
+
         JPanel centerPanel = new JPanel(new BorderLayout(5, 10));
         centerPanel.add(filterPanel, BorderLayout.NORTH);
         centerPanel.add(new JScrollPane(table), BorderLayout.CENTER);
         add(centerPanel, BorderLayout.CENTER);
 
-        // Bottom action bar
-        JPanel buttonPanel = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
+        // Bottom action bar with Quantity selector & Add to Cart
+        JPanel bottomBar = new JPanel(new BorderLayout(10, 0));
+
+        JPanel leftActions = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         JButton detailsButton = new JButton("View Details");
         JButton backButton = new JButton("Back to Dashboard");
+        leftActions.add(detailsButton);
+        leftActions.add(backButton);
 
-        buttonPanel.add(detailsButton);
-        buttonPanel.add(backButton);
-        add(buttonPanel, BorderLayout.SOUTH);
+        JPanel cartActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
+        quantitySpinner.setPreferredSize(new Dimension(64, 28));
+        addToCartButton.setBackground(new Color(14, 116, 144));
+        addToCartButton.setForeground(Color.WHITE);
+        addToCartButton.setOpaque(true);
+        addToCartButton.setBorderPainted(false);
+        addToCartButton.setFont(new Font("SansSerif", Font.BOLD, 12));
+        addToCartButton.setFocusPainted(false);
+
+        goToCheckoutButton.setFocusPainted(false);
+
+        cartActions.add(new JLabel("Quantity:"));
+        cartActions.add(quantitySpinner);
+        cartActions.add(addToCartButton);
+        cartActions.add(goToCheckoutButton);
+
+        bottomBar.add(leftActions, BorderLayout.WEST);
+        bottomBar.add(cartActions, BorderLayout.EAST);
+        add(bottomBar, BorderLayout.SOUTH);
 
         // Event listeners
         searchButton.addActionListener(e -> searchProducts());
@@ -122,13 +157,152 @@ public class CataloguePanel extends JPanel {
         });
 
         detailsButton.addActionListener(e -> viewDetails());
-        backButton.addActionListener(e -> frame.show("dashboard"));
+        backButton.addActionListener(e -> frame.showDashboard(user));
+        addToCartButton.addActionListener(e -> handleAddToCart());
+        goToCheckoutButton.addActionListener(e -> frame.showCheckout(user));
     }
 
     public void setUser(User user) {
         this.user = user;
         loadCategories();
         searchProducts();
+    }
+
+    private void syncQuantitySpinnerWithSelection() {
+        int viewRow = table.getSelectedRow();
+        if (viewRow < 0) {
+            qtyModel.setMaximum(999);
+            qtyModel.setValue(1);
+            addToCartButton.setEnabled(false);
+            return;
+        }
+        int modelRow = table.convertRowIndexToModel(viewRow);
+        Product selected = current.get(modelRow);
+        int stock = selected.getStockQuantity();
+        if (stock <= 0) {
+            qtyModel.setMaximum(1);
+            qtyModel.setValue(1);
+            addToCartButton.setEnabled(false);
+        } else {
+            qtyModel.setMaximum(stock);
+            int currentVal = ((Number) qtyModel.getValue()).intValue();
+            if (currentVal > stock || currentVal < 1) {
+                qtyModel.setValue(1);
+            }
+            addToCartButton.setEnabled(true);
+        }
+    }
+
+    private void handleAddToCart() {
+        if (user == null) {
+            JOptionPane.showMessageDialog(this, "Please log in first.", "Authentication Required", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+        int viewRow = table.getSelectedRow();
+        if (viewRow < 0) {
+            JOptionPane.showMessageDialog(this, "Please select a product from the table first.", "No Product Selected", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        int modelRow = table.convertRowIndexToModel(viewRow);
+        Product selected = current.get(modelRow);
+        int requestedQty = ((Number) quantitySpinner.getValue()).intValue();
+
+        try {
+            Product latest = service.getProductById(selected.getId()).orElse(selected);
+            if (latest.getStockQuantity() <= 0) {
+                JOptionPane.showMessageDialog(this, latest.getName() + " is currently out of stock.", "Out of Stock", JOptionPane.WARNING_MESSAGE);
+                searchProducts();
+                return;
+            }
+            if (requestedQty <= 0 || requestedQty > latest.getStockQuantity()) {
+                JOptionPane.showMessageDialog(this,
+                        "Please select a quantity between 1 and " + latest.getStockQuantity() + ".",
+                        "Invalid Quantity", JOptionPane.WARNING_MESSAGE);
+                return;
+            }
+
+            int finalCartQty = upsertCartItem(user.getId(), latest.getId(), requestedQty, latest.getStockQuantity());
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Added " + requestedQty + " x " + latest.getName() + " to your cart.\n"
+                            + "Total quantity in cart for this item: " + finalCartQty,
+                    "Added to Cart",
+                    JOptionPane.INFORMATION_MESSAGE
+            );
+            qtyModel.setValue(1);
+        } catch (IllegalArgumentException ex) {
+            JOptionPane.showMessageDialog(this, ex.getMessage(), "Stock Limit Reached", JOptionPane.WARNING_MESSAGE);
+        } catch (SQLException ex) {
+            JOptionPane.showMessageDialog(this, "Database error while updating cart: " + ex.getMessage(), "Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private int upsertCartItem(int userId, int productId, int addQty, int maxStock) throws SQLException {
+        String findCartSql = "SELECT id FROM cart WHERE user_id = ? LIMIT 1";
+        String createCartSql = "INSERT INTO cart (user_id) VALUES (?)";
+        String selectItemSql = "SELECT id, quantity FROM cart_items WHERE cart_id = ? AND product_id = ?";
+        String updateItemSql = "UPDATE cart_items SET quantity = ? WHERE id = ?";
+        String insertItemSql = "INSERT INTO cart_items (cart_id, product_id, quantity) VALUES (?, ?, ?)";
+
+        try (Connection conn = DBConnection.getConnection()) {
+            Integer cartId = null;
+            try (PreparedStatement ps = conn.prepareStatement(findCartSql)) {
+                ps.setInt(1, userId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        cartId = rs.getInt("id");
+                    }
+                }
+            }
+            if (cartId == null) {
+                try (PreparedStatement ps = conn.prepareStatement(createCartSql, PreparedStatement.RETURN_GENERATED_KEYS)) {
+                    ps.setInt(1, userId);
+                    ps.executeUpdate();
+                    try (ResultSet keys = ps.getGeneratedKeys()) {
+                        if (keys.next()) {
+                            cartId = keys.getInt(1);
+                        }
+                    }
+                }
+            }
+
+            Integer existingRowId = null;
+            int existingQty = 0;
+            try (PreparedStatement ps = conn.prepareStatement(selectItemSql)) {
+                ps.setInt(1, cartId);
+                ps.setInt(2, productId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (rs.next()) {
+                        existingRowId = rs.getInt("id");
+                        existingQty = rs.getInt("quantity");
+                    }
+                }
+            }
+
+            int newQty = existingQty + addQty;
+            if (newQty > maxStock) {
+                throw new IllegalArgumentException(
+                        "Cannot add " + addQty + " more unit(s). You already have " + existingQty
+                                + " in your cart and only " + maxStock + " unit(s) are available in stock.");
+            }
+
+            if (existingRowId != null) {
+                try (PreparedStatement ps = conn.prepareStatement(updateItemSql)) {
+                    ps.setInt(1, newQty);
+                    ps.setInt(2, existingRowId);
+                    ps.executeUpdate();
+                }
+            } else {
+                try (PreparedStatement ps = conn.prepareStatement(insertItemSql)) {
+                    ps.setInt(1, cartId);
+                    ps.setInt(2, productId);
+                    ps.setInt(3, addQty);
+                    ps.executeUpdate();
+                }
+            }
+            return newQty;
+        }
     }
 
     private void loadCategories() {
@@ -195,6 +369,12 @@ public class CataloguePanel extends JPanel {
                     ? "No matching products found."
                     : "Showing " + current.size() + " product(s)");
 
+            if (!current.isEmpty()) {
+                table.setRowSelectionInterval(0, 0);
+            } else {
+                syncQuantitySpinnerWithSelection();
+            }
+
         } catch (NumberFormatException e) {
             JOptionPane.showMessageDialog(
                     this,
@@ -229,7 +409,6 @@ public class CataloguePanel extends JPanel {
         int modelRow = table.convertRowIndexToModel(viewRow);
         Product selected = current.get(modelRow);
 
-        // Fetch latest stock/price from DB before showing details
         Product p = selected;
         try {
             p = service.getProductById(selected.getId()).orElse(selected);

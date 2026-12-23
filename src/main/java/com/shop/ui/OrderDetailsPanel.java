@@ -17,14 +17,10 @@ import java.awt.*;
 import java.math.BigDecimal;
 import java.text.SimpleDateFormat;
 
-/**
- * Order Details Screen.
- * Retrieves complete order metadata, customer info, payment info, latest status,
- * and itemized product breakdown strictly scoped to the logged-in customer.
- */
 public class OrderDetailsPanel extends JPanel {
 
     private static final Color PRIMARY = new Color(14, 116, 144);
+    private static final Color DANGER = new Color(185, 28, 28);
     private static final Color TEXT_DARK = new Color(15, 23, 42);
     private static final Color TEXT_MUTED = new Color(100, 116, 139);
     private static final Color CANVAS = new Color(244, 246, 250);
@@ -36,6 +32,7 @@ public class OrderDetailsPanel extends JPanel {
 
     private User currentUser;
     private int currentOrderId;
+    private Order loadedOrder;
 
     private final JLabel headingLabel = new JLabel("Order Details");
     private final JLabel statusBadgeLabel = new JLabel(" ");
@@ -66,6 +63,7 @@ public class OrderDetailsPanel extends JPanel {
 
     private final JButton backToHistoryBtn = new JButton("Back to Order History");
     private final JButton refreshBtn = new JButton("Refresh");
+    private final JButton cancelOrderBtn = new JButton("Cancel Order");
     private final JButton dashboardBtn = new JButton("Dashboard");
 
     public OrderDetailsPanel(MainFrame frame) {
@@ -87,6 +85,7 @@ public class OrderDetailsPanel extends JPanel {
         backToHistoryBtn.addActionListener(e -> frame.showOrderHistory(currentUser));
         dashboardBtn.addActionListener(e -> frame.showDashboard(currentUser));
         refreshBtn.addActionListener(e -> loadOrderDetails());
+        cancelOrderBtn.addActionListener(e -> handleCancelOrder());
     }
 
     private JPanel buildHeader() {
@@ -109,7 +108,6 @@ public class OrderDetailsPanel extends JPanel {
         JPanel center = new JPanel(new BorderLayout(0, 12));
         center.setOpaque(false);
 
-        // Top: Order Info Card (GridBagLayout so long addresses wrap without clipping)
         JPanel infoCard = createCardPanel("Order & Customer Information");
         infoCard.setLayout(new GridBagLayout());
         GridBagConstraints g = new GridBagConstraints();
@@ -127,7 +125,6 @@ public class OrderDetailsPanel extends JPanel {
         addGridPair(infoCard, g, 2, 3, "Payment Reference:", txRefValue);
         addGridPair(infoCard, g, 0, 4, "Contact Phone:", phoneValue);
 
-        // Shipping Address spanning right columns with clean word wrapping
         JLabel addrKey = new JLabel("Shipping Address:");
         addrKey.setFont(new Font("SansSerif", Font.BOLD, 12));
         addrKey.setForeground(TEXT_MUTED);
@@ -145,7 +142,6 @@ public class OrderDetailsPanel extends JPanel {
         g.gridx = 3; g.gridy = 4; g.weightx = 1.0; g.gridwidth = 1;
         infoCard.add(addressValue, g);
 
-        // Center: Ordered Items Table
         JPanel tableCard = createCardPanel("Ordered Products");
         tableCard.setLayout(new BorderLayout());
         itemsTable.setRowHeight(26);
@@ -171,7 +167,6 @@ public class OrderDetailsPanel extends JPanel {
         scroll.setBorder(new LineBorder(BORDER_COLOR, 1));
         tableCard.add(scroll, BorderLayout.CENTER);
 
-        // Bottom inside center: Summary box aligned right
         JPanel summaryWrap = new JPanel(new BorderLayout());
         summaryWrap.setOpaque(false);
 
@@ -220,10 +215,20 @@ public class OrderDetailsPanel extends JPanel {
         backToHistoryBtn.setFocusPainted(false);
         refreshBtn.setFocusPainted(false);
         dashboardBtn.setFocusPainted(false);
+
+        cancelOrderBtn.setFocusPainted(false);
+        cancelOrderBtn.setBackground(DANGER);
+        cancelOrderBtn.setForeground(Color.WHITE);
+        cancelOrderBtn.setOpaque(true);
+        cancelOrderBtn.setBorderPainted(false);
+        cancelOrderBtn.setFont(new Font("SansSerif", Font.BOLD, 12));
+        cancelOrderBtn.setEnabled(false);
+
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
         left.setOpaque(false);
         left.add(backToHistoryBtn);
         left.add(refreshBtn);
+        left.add(cancelOrderBtn);
 
         footer.add(left, BorderLayout.WEST);
         footer.add(dashboardBtn, BorderLayout.EAST);
@@ -243,6 +248,7 @@ public class OrderDetailsPanel extends JPanel {
         headingLabel.setText("Order Details - #" + currentOrderId);
         statusBadgeLabel.setText("Loading...");
         refreshBtn.setEnabled(false);
+        cancelOrderBtn.setEnabled(false);
 
         final User userSnapshot = currentUser;
         final int orderIdSnapshot = currentOrderId;
@@ -274,12 +280,71 @@ public class OrderDetailsPanel extends JPanel {
         }.execute();
     }
 
+    private void handleCancelOrder() {
+        if (currentUser == null || loadedOrder == null || !orderService.canCancelOrder(loadedOrder)) {
+            return;
+        }
+        String reason = JOptionPane.showInputDialog(
+                this,
+                "Are you sure you want to cancel Order #" + loadedOrder.getId()
+                        + "?\nProduct stock will be restored automatically.\n\nOptional cancellation reason:",
+                "Confirm Order Cancellation",
+                JOptionPane.WARNING_MESSAGE
+        );
+        if (reason == null) {
+            return;
+        }
+
+        cancelOrderBtn.setEnabled(false);
+        refreshBtn.setEnabled(false);
+        statusBadgeLabel.setText("Cancelling...");
+
+        final User userSnapshot = currentUser;
+        final int orderIdSnapshot = loadedOrder.getId();
+
+        new SwingWorker<Order, Void>() {
+            @Override
+            protected Order doInBackground() throws Exception {
+                return orderService.cancelOrder(userSnapshot, orderIdSnapshot, reason);
+            }
+
+            @Override
+            protected void done() {
+                refreshBtn.setEnabled(true);
+                try {
+                    Order cancelled = get();
+                    renderOrder(cancelled);
+                    JOptionPane.showMessageDialog(
+                            OrderDetailsPanel.this,
+                            "Order #" + cancelled.getId() + " has been cancelled and product stock has been restored.",
+                            "Order Cancelled",
+                            JOptionPane.INFORMATION_MESSAGE
+                    );
+                } catch (Exception ex) {
+                    Throwable cause = ex.getCause() != null ? ex.getCause() : ex;
+                    JOptionPane.showMessageDialog(
+                            OrderDetailsPanel.this,
+                            cause.getMessage(),
+                            "Cancellation Failed",
+                            JOptionPane.ERROR_MESSAGE
+                    );
+                    loadOrderDetails();
+                }
+            }
+        }.execute();
+    }
+
     private void renderOrder(Order order) {
+        this.loadedOrder = order;
         SimpleDateFormat sdf = new SimpleDateFormat("dd MMM yyyy, hh:mm a");
         String statusText = capitalize(order.getStatus());
 
         headingLabel.setText("Order Details - #" + order.getId());
         statusBadgeLabel.setText("Status: " + statusText + " ");
+        statusBadgeLabel.setForeground("cancelled".equalsIgnoreCase(order.getStatus()) ? DANGER : PRIMARY);
+
+        boolean cancellable = orderService.canCancelOrder(order);
+        cancelOrderBtn.setEnabled(cancellable);
 
         orderIdValue.setText("#" + order.getId() + " ");
         orderDateValue.setText((order.getCreatedAt() == null ? "-" : sdf.format(order.getCreatedAt())) + " ");
@@ -291,7 +356,6 @@ public class OrderDetailsPanel extends JPanel {
         txRefValue.setText(nonEmpty(order.getTransactionReference()) + " ");
         phoneValue.setText(nonEmpty(order.getContactPhone()) + " ");
         addressValue.setText(nonEmpty(order.getShippingAddress()));
-        addressValue.setToolTipText(order.getShippingAddress());
 
         itemsModel.setRowCount(0);
         for (OrderItem item : order.getItems()) {
@@ -373,3 +437,4 @@ public class OrderDetailsPanel extends JPanel {
         return value.substring(0, 1).toUpperCase() + value.substring(1).toLowerCase();
     }
 }
+

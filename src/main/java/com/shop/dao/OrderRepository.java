@@ -9,8 +9,8 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Persistence contract for order placement, order history, and order details.
- * Reused by Order Lifecycle/Cancellation and Invoice Generation modules.
+ * Persistence contract for order placement, order history, order details,
+ * and Member 2 lifecycle management (cancellation, stock restoration, admin status flow).
  */
 public interface OrderRepository {
 
@@ -47,4 +47,32 @@ public interface OrderRepository {
     Optional<Order> findOrderDetailsByIdAndUser(int orderId, int userId) throws SQLException;
 
     Optional<Order> findOrderDetailsByIdAndUser(Connection conn, int orderId, int userId) throws SQLException;
+
+    // -------------------------------------------------------------------------
+    // Member 2: Order Lifecycle, Cancellation & Stock Restoration
+    // -------------------------------------------------------------------------
+
+    default List<Order> findAllOrders(String statusFilter) throws SQLException {
+        throw new UnsupportedOperationException("findAllOrders not implemented");
+    }
+
+    default Optional<Order> findOrderDetailsById(int orderId) throws SQLException {
+        throw new UnsupportedOperationException("findOrderDetailsById not implemented");
+    }
+
+    default Optional<Order> lockOrderForUpdate(Connection conn, int orderId) throws SQLException {
+        throw new UnsupportedOperationException("lockOrderForUpdate not implemented");
+    }
+
+    default boolean updateOrderStatus(Connection conn, int orderId, String newStatus) throws SQLException {
+        throw new UnsupportedOperationException("updateOrderStatus not implemented");
+    }
+
+    default boolean restoreProductStock(Connection conn, int productId, int quantity) throws SQLException {
+        throw new UnsupportedOperationException("restoreProductStock not implemented");
+    }
+
+    default void insertInventoryReturnTransaction(Connection conn, int productId, int quantity, int orderId, String reason) throws SQLException {
+        throw new UnsupportedOperationException("insertInventoryReturnTransaction not implemented");
+    }
 }

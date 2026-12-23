@@ -4,11 +4,6 @@ import java.math.BigDecimal;
 import java.sql.Connection;
 import java.sql.SQLException;
 
-/**
- * Integration boundary allowing the Payment & Order Lifecycle module to own
- * payment persistence rules while Checkout & Order Management records the
- * initial COD payment state inside the order-placement transaction.
- */
 public interface PaymentRecordWriter {
 
     void recordPayment(Connection conn,
@@ -17,4 +12,11 @@ public interface PaymentRecordWriter {
                        String paymentStatus,
                        BigDecimal amount,
                        String transactionReference) throws SQLException;
+
+    default boolean updatePaymentStatus(Connection conn,
+                                        int orderId,
+                                        String paymentStatus,
+                                        String transactionReference) throws SQLException {
+        throw new UnsupportedOperationException("updatePaymentStatus not implemented");
+    }
 }
